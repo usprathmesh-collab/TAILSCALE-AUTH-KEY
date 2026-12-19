@@ -1,93 +1,155 @@
-name: Secure RDP
+name: RDP Best
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner: windows-2025 (free) or win-fast (paid larger runner)"
+        default: "windows-2025"
+        required: true
 
 jobs:
-  secure-rdp:
-    # Larger runner (Windows Server 2025). Free fallback: windows-2025
-    runs-on: win-fast
-    runs-on: windows-2025: 360
+  rdp:
+    # Free Windows Server 2025 runner. For a paid fast runner, change to: win-fast
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
 
     env:
       RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
 
     steps:
-      - name: Configure Windows RDP and speed tweaks
+      - name: Check secrets
+        shell: pwsh
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY2 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) { throw "Secret RDP_PASSWORD is missing" }
+          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) { throw "Secret TAILSCALE_AUTH_KEY2 is missing" }
+          Write-Host "Secrets OK"
+
+      - name: Enable RDP and speed tweaks
         shell: pwsh
         run: |
-          # RDP on, NLA on
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1
-          Set-Service TermService -StartupType Automatic
-          Start-Service TermService
+          Set-Service -Name TermService -StartupType Automatic
+          Restart-Service -Name TermService -Force
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
 
-          New-NetFirewallRule -DisplayName "RDP over Tailscale" -Direction Inbound `
-            -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 `
-            -Action Allow -ErrorAction SilentlyContinue
-
-          # Speed: High Performance power plan (no CPU throttling or sleep)
+          # Speed: High Performance power plan, no sleep
           powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
           powercfg /change monitor-timeout-ac 0
           powercfg /change standby-timeout-ac 0
 
-          # Speed: stop Defender real-time scanning from slowing the disk and CPU
+          # Speed: Defender real-time scan off
           Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
 
-          # Speed: RDP prefers fast, smooth rendering
+          # Lag fix: lighter RDP graphics (16-bit colour, no wallpaper, UDP+TCP)
           $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
           New-Item -Path $ts -Force | Out-Null
+          Set-ItemProperty -Path $ts -Name ColorDepth -Value 3 -Type DWord
+          Set-ItemProperty -Path $ts -Name fNoRemoteDesktopWallpaper -Value 1 -Type DWord
           Set-ItemProperty -Path $ts -Name fClientDisableUDP -Value 0 -Type DWord
-          Set-ItemProperty -Path $ts -Name fEnableVirtualizedGraphics -Value 1 -Type DWord
-          Set-ItemProperty -Path $ts -Name MaxCompressionLevel -Value 2 -Type DWord
+          Set-ItemProperty -Path $ts -Name SelectTransport -Value 0 -Type DWord
 
-      - name: Create RDP User
-        shell: pwsh
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "RDP_PASSWORD secret is missing"
+          # Lag fix: stop heavy background services
+          foreach ($svc in 'wuauserv','WSearch','DiagTrack','SysMain') {
+            Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+            Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
           }
 
+          # Turbo: CPU priority to foreground programs (Programs, not Background services)
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name Win32PrioritySeparation -Value 38 -Type DWord
+
+          # Turbo: no animations or transparency for every new user (applies to RDP user at first login)
+          try {
+            reg load HKU\TmpDefault "C:\Users\Default\NTUSER.DAT" | Out-Null
+            reg add "HKU\TmpDefault\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" /v VisualFXSetting /t REG_DWORD /d 2 /f | Out-Null
+            reg add "HKU\TmpDefault\Control Panel\Desktop" /v UserPreferencesMask /t REG_BINARY /d 9012038010000000 /f | Out-Null
+            reg add "HKU\TmpDefault\Control Panel\Desktop" /v MenuShowDelay /t REG_SZ /d 0 /f | Out-Null
+            reg add "HKU\TmpDefault\Control Panel\Desktop\WindowMetrics" /v MinAnimate /t REG_SZ /d 0 /f | Out-Null
+            reg add "HKU\TmpDefault\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v EnableTransparency /t REG_DWORD /d 0 /f | Out-Null
+            reg add "HKU\TmpDefault\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v TaskbarAnimations /t REG_DWORD /d 0 /f | Out-Null
+            [gc]::Collect()
+            Start-Sleep -Seconds 2
+            reg unload HKU\TmpDefault | Out-Null
+          } catch { Write-Host "Visual tweaks skipped: $_" }
+
+          # Turbo: show full details quickly, no Server Manager popup at login
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Name DoNotOpenServerManagerAtLogon -Value 1 -Type DWord -ErrorAction SilentlyContinue
+
+          # Turbo2: temp files and browser caches on the fast D: drive
+          New-Item -ItemType Directory -Path 'D:\Temp','D:\ChromeCache','D:\EdgeCache' -Force | Out-Null
+          icacls 'D:\Temp' /grant 'Everyone:(OI)(CI)F' | Out-Null
+          icacls 'D:\ChromeCache' /grant 'Everyone:(OI)(CI)F' | Out-Null
+          icacls 'D:\EdgeCache' /grant 'Everyone:(OI)(CI)F' | Out-Null
+          [Environment]::SetEnvironmentVariable('TEMP', 'D:\Temp', 'Machine')
+          [Environment]::SetEnvironmentVariable('TMP', 'D:\Temp', 'Machine')
+          foreach ($p in @(
+            @('HKLM:\SOFTWARE\Policies\Google\Chrome', 'D:\ChromeCache'),
+            @('HKLM:\SOFTWARE\Policies\Microsoft\Edge', 'D:\EdgeCache'))) {
+            New-Item -Path $p[0] -Force | Out-Null
+            Set-ItemProperty -Path $p[0] -Name DiskCacheDir -Value $p[1] -Type String
+            Set-ItemProperty -Path $p[0] -Name BackgroundModeEnabled -Value 0 -Type DWord
+          }
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name StartupBoostEnabled -Value 0 -Type DWord
+
+          # Turbo2: no SmartScreen checks, lighter Defender, no heavy scheduled tasks
+          $sys = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+          New-Item -Path $sys -Force | Out-Null
+          Set-ItemProperty -Path $sys -Name EnableSmartScreen -Value 0 -Type DWord
+          Set-MpPreference -DisableIOAVProtection $true -DisableBehaviorMonitoring $true -DisableScriptScanning $true -MAPSReporting 0 -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath 'C:\','D:\' -ErrorAction SilentlyContinue
+          Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -like '\Microsoft\Windows\UpdateOrchestrator\*' -or $_.TaskPath -like '\Microsoft\Windows\Windows Defender\*' -or $_.TaskPath -like '\Microsoft\Windows\Defrag\*' -or $_.TaskPath -like '\Microsoft\Windows\WindowsUpdate\*' } | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+
+          # Smoothness: 60 fps remote screen updates (default is 30)
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' -Name DWMFRAMEINTERVAL -Value 15 -Type DWord
+          Write-Host "RDP enabled"
+
+      - name: Create RDP user
+        shell: pwsh
+        run: |
           $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
 
           if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
             Set-LocalUser -Name "RDP" -Password $securePass
-          }
-          else {
-            New-LocalUser -Name "RDP" -Password $securePass -PasswordNeverExpires
+          } else {
+            New-LocalUser -Name "RDP" -Password $securePass -PasswordNeverExpires -AccountNeverExpires | Out-Null
           }
 
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
           Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+          Write-Host "User RDP ready"
 
-          Write-Host "RDP user configured successfully"
-
-      # Faster than downloading the MSI by hand (uses cache)
       - name: Connect Tailscale
         uses: tailscale/github-action@v3
         with:
-          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
-          hostname: secure-rdp-${{ github.run_id }}
+          authkey: ${{ secrets.TAILSCALE_AUTH_KEY2 }}
+          hostname: gh-rdp-${{ github.run_id }}
           use-cache: 'true'
 
       - name: Show address and keep alive
         shell: pwsh
         run: |
           $exe = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          $ip = $null
+          if (-not (Test-Path $exe)) { $exe = (Get-Command tailscale -ErrorAction Stop).Source }
 
+          $ip = $null
           for ($i = 0; $i -lt 20 -and -not $ip; $i++) {
-            $ip = (& $exe ip -4 | Select-Object -First 1)
+            $ip = (& $exe ip -4 2>$null | Select-Object -First 1)
             if (-not $ip) { Start-Sleep -Seconds 3 }
           }
+          if (-not $ip) { throw "Tailscale IP not available" }
 
-          if (-not $ip) { throw "Tailscale IP unavailable" }
-
-          Write-Host "RDP ADDRESS: $ip"
-          Write-Host "USERNAME: .\RDP"
-          Write-Host "Password is stored securely in GitHub Secrets"
+          Write-Host ""
+          Write-Host "=============================="
+          Write-Host "ADDRESS : $ip"
+          Write-Host "USERNAME: RDP"
+          Write-Host "PASSWORD: value of RDP_PASSWORD secret"
+          Write-Host "=============================="
+          Write-Host ""
 
           while ($true) {
-            Write-Host "RDP connection active"
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP active"
             Start-Sleep -Seconds 300
           }
